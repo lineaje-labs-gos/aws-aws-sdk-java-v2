@@ -1,0 +1,6 @@
+{
+    "type": "bugfix",
+    "category": "Amazon S3",
+    "contributor": "",
+    "description": "Fixed resuming a paused upload that S3 no longer has, for example because it was aborted, so that a multipart-enabled `S3AsyncClient` starts a new multipart upload instead of failing with NoSuchUploadException."
+}

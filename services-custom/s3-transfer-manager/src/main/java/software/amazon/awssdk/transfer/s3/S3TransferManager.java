@@ -403,8 +403,11 @@ public interface S3TransferManager extends SdkAutoCloseable {
      * {@link ResumableFileUpload}. The SDK will skip the data that has already been upload since the last pause
      * and only upload the remaining data from the source file.
      * <p>
-     * If it is determined that the source file has be modified since the last pause, the SDK will upload the object from the
-     * beginning as if it is a new {@link UploadFileRequest}.
+     * If the length or the last modified time of the source file differs from the values recorded in the
+     * {@link ResumableFileUpload} when the upload started, the SDK will upload the object from the beginning as if it is a new
+     * {@link UploadFileRequest}. The SDK reads the last modified time at millisecond precision, or coarser where the platform
+     * reports coarser times, and cannot detect a change that keeps both values, such as a same-size rewrite within that
+     * precision or a tool that restores the modification time.
      *
      * <p>
      * The SSE-C customer key ({@link PutObjectRequest#sseCustomerKey()}) is not persisted when a

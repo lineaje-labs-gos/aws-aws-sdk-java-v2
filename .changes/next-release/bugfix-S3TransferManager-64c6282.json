@@ -1,0 +1,6 @@
+{
+    "type": "bugfix",
+    "category": "S3 Transfer Manager",
+    "contributor": "",
+    "description": "Fixed `FileUpload#pause()` returning a `ResumableFileUpload` without the multipart upload ID when the upload fails at the same time."
+}
