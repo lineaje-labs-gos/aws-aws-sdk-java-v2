@@ -38,7 +38,8 @@ public class MultipartDownloadResumeContext {
     private final SortedSet<Integer> completedParts;
 
     /**
-     * Keep track of the byte index to the last byte of the last completed part
+     * The length of the parts completed so far when parts complete in order, as in {@link MultipartDownloaderSubscriber}, or
+     * the object size, which {@link ParallelMultipartDownloaderSubscriber} stores when part 1 completes.
      */
     private final AtomicLong bytesToLastCompletedParts;
 
@@ -77,6 +78,13 @@ public class MultipartDownloadResumeContext {
 
     public void addToBytesToLastCompletedParts(long bytes) {
         bytesToLastCompletedParts.addAndGet(bytes);
+    }
+
+    /**
+     * Replaces the stored byte count. {@link ParallelMultipartDownloaderSubscriber} uses it to store the object size.
+     */
+    public void bytesToLastCompletedParts(long bytes) {
+        bytesToLastCompletedParts.set(bytes);
     }
 
     public void totalParts(int totalParts) {

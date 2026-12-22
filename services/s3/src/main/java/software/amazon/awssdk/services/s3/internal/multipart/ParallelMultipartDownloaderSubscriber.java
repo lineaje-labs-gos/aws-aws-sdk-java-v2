@@ -76,8 +76,9 @@ public class ParallelMultipartDownloaderSubscriber
     /**
      * The future returned to the user when calling
      * {@link S3AsyncClient#getObject(GetObjectRequest, AsyncResponseTransformer) getObject}. This will be completed once the last
-     * part finishes. Contrary to the linear code path, the future returned to the user is handled here so that we can complete it
-     * once the last part writting to the file is completed.
+     * part finishes, or in {@link #onSubscribe(Subscription)} when a resumed download has no part left. Contrary to the linear
+     * code path, the future returned to the user is handled here so that we can complete it once the last part writting to the
+     * file is completed.
      */
     private final CompletableFuture<GetObjectResponse> resultFuture;
 
@@ -150,7 +151,7 @@ public class ParallelMultipartDownloaderSubscriber
     private final AtomicBoolean isCompletedExceptionally = new AtomicBoolean(false);
 
     /**
-     * When resuming a paused download, indicates which parts were already completed before pausing.
+     * When resuming a paused download, the parts completed before pausing, which this download skips.
      */
     private final Set<Integer> initialCompletedParts;
 
@@ -166,12 +167,9 @@ public class ParallelMultipartDownloaderSubscriber
         this.completedParts = new AtomicInteger(initialCompletedParts.size());
 
         if (resumingDownload()) {
-            int totalPartsFromInitialRequest = MultipartDownloadUtils.multipartDownloadResumeContext(getObjectRequest)
-                                                                     .map(MultipartDownloadResumeContext::totalParts)
-                                                                     .orElse(0);
-            if (totalPartsFromInitialRequest > 0) {
-                totalPartsFuture.complete(totalPartsFromInitialRequest);
-            }
+            MultipartDownloadUtils.multipartDownloadResumeContext(getObjectRequest)
+                                  .filter(ParallelMultipartDownloaderSubscriber::hasPartCount)
+                                  .ifPresent(ctx -> totalPartsFuture.complete(ctx.totalParts()));
             getObjectResponse = MultipartDownloadUtils.multipartDownloadResumeContext(getObjectRequest)
                                                       .map(MultipartDownloadResumeContext::response)
                                                       .orElse(null);
@@ -181,13 +179,26 @@ public class ParallelMultipartDownloaderSubscriber
         }
     }
 
+    /**
+     * Part 1 is skipped only when the part count is known, because otherwise its response is needed for the count.
+     */
     private static Set<Integer> initialCompletedParts(GetObjectRequest getObjectRequest) {
         return Collections.unmodifiableSet(
             MultipartDownloadUtils.multipartDownloadResumeContext(getObjectRequest)
-                                  .map(MultipartDownloadResumeContext::completedParts)
-                                  .<Set<Integer>>map(HashSet::new)
+                                  .map(ctx -> {
+                                      Set<Integer> parts = new HashSet<>(ctx.completedParts());
+                                      if (!hasPartCount(ctx)) {
+                                          parts.remove(1);
+                                      }
+                                      return parts;
+                                  })
                                   .orElse(Collections.emptySet())
         );
+    }
+
+    private static boolean hasPartCount(MultipartDownloadResumeContext ctx) {
+        Integer totalParts = ctx.totalParts();
+        return totalParts != null && totalParts > 0;
     }
 
     private boolean resumingDownload() {
@@ -204,6 +215,12 @@ public class ParallelMultipartDownloaderSubscriber
             return;
         }
         this.subscription = s;
+        Integer totalParts = totalPartsFuture.getNow(null);
+        if (totalParts != null && completedParts.get() >= totalParts) {
+            // The download this one resumes completed every part after it was paused
+            completeMultipartDownload(completedParts.get(), totalParts);
+            return;
+        }
         synchronized (subscriptionLock) {
             subscription.request(maxInFlightParts);
         }
@@ -260,7 +277,7 @@ public class ParallelMultipartDownloaderSubscriber
 
     private void sendNextRequest(AsyncResponseTransformer<GetObjectResponse, GetObjectResponse> asyncResponseTransformer,
                                  int currentPartNumber, int totalParts) {
-        if (inFlightRequestsNum.get() + completedParts.get() >= totalParts) {
+        if (resultFuture.isDone() || inFlightRequestsNum.get() + completedParts.get() >= totalParts) {
             return;
         }
 
@@ -282,22 +299,12 @@ public class ParallelMultipartDownloaderSubscriber
             log.debug(() -> "Completed part: " + currentPartNumber);
 
             inFlightRequests.remove(currentPartNumber);
-            completedParts.incrementAndGet();
+            int completed = completedParts.incrementAndGet();
             MultipartDownloadUtils.multipartDownloadResumeContext(getObjectRequest)
                                   .ifPresent(ctx -> ctx.addCompletedPart(currentPartNumber));
 
-            if (completedParts.get() >= totalParts) {
-                if (completedParts.get() > totalParts) {
-                    resultFuture.completeExceptionally(new IllegalStateException("Total parts exceeded"));
-                } else {
-                    updateResumeContextForCompletion(res);
-                    resultFuture.complete(getObjectResponse);
-                }
-
-                synchronized (subscriptionLock) {
-                    subscription.cancel();
-                }
-
+            if (completed >= totalParts) {
+                completeMultipartDownload(completed, totalParts);
             } else {
                 processPendingTransformers(res.partsCount());
                 synchronized (subscriptionLock) {
@@ -307,12 +314,15 @@ public class ParallelMultipartDownloaderSubscriber
         });
     }
 
-    private void updateResumeContextForCompletion(GetObjectResponse response) {
-        ContentRangeParser.totalBytes(response.contentRange())
-                          .ifPresent(total -> MultipartDownloadUtils
-                              .multipartDownloadResumeContext(getObjectRequest)
-                              .ifPresent(ctx ->
-                                             ctx.addToBytesToLastCompletedParts(total)));
+    private void completeMultipartDownload(int completed, int totalParts) {
+        if (completed > totalParts) {
+            resultFuture.completeExceptionally(new IllegalStateException("Total parts exceeded"));
+        } else {
+            resultFuture.complete(getObjectResponse);
+        }
+        synchronized (subscriptionLock) {
+            subscription.cancel();
+        }
     }
 
     private void sendFirstRequest(AsyncResponseTransformer<GetObjectResponse, GetObjectResponse> asyncResponseTransformer) {
@@ -332,7 +342,7 @@ public class ParallelMultipartDownloaderSubscriber
             }
 
             log.debug(() -> "Completed part: 1");
-            completedParts.incrementAndGet();
+            int completed = completedParts.incrementAndGet();
 
             if (!hasMultipleParts(res)) {
                 setInitialPartCountAndEtag(res);
@@ -343,16 +353,27 @@ public class ParallelMultipartDownloaderSubscriber
             log.debug(() -> "Multipart object detected, performing multipart download");
 
             // Record part 1 before setInitialPartCountAndEtag: completing totalPartsFuture can send and finish every
-            // remaining part synchronously, which completes resultFuture with getObjectResponse.
+            // remaining part synchronously, which completes resultFuture with getObjectResponse. The object size is stored
+            // before the part count, so a context with a part count has the size. The response and part count are stored
+            // before part 1 is listed, because a download resumed from this context skips a listed part 1. The size is set,
+            // not added, because a download resumed from this context can download part 1 again.
             getObjectResponse = res;
             MultipartDownloadUtils.multipartDownloadResumeContext(getObjectRequest)
                                   .ifPresent(ctx -> {
-                                      ctx.addCompletedPart(1);
+                                      ContentRangeParser.totalBytes(res.contentRange())
+                                                        .ifPresent(ctx::bytesToLastCompletedParts);
                                       ctx.response(res);
                                       ctx.totalParts(res.partsCount());
+                                      ctx.addCompletedPart(1);
                                   });
 
             setInitialPartCountAndEtag(res);
+
+            if (completed >= res.partsCount()) {
+                // A resumed download finishes with part 1 when every other part was completed before pausing
+                completeMultipartDownload(completed, res.partsCount());
+                return;
+            }
 
             processPendingTransformers(res.partsCount());
 
